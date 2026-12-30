@@ -1,0 +1,7 @@
+host,port,description
+api.cluster.example.com,6443,OpenShift API
+registry.example.com,443,Harbor Registry
+192.168.1.10,2049,NFS Storage
+192.168.1.20,53,DNS Server
+192.168.1.30,22623,Machine Config Server
+monitoring.example.com,9090,"Prometheus, Production"
