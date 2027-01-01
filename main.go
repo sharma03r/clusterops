@@ -1,11 +1,12 @@
 package main
 
 import (
+	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
-	"strings"
-	"text/tabwriter"
+	"os/signal"
 
 	"github.com/sharma03r/clusterops/internal/network"
 )
@@ -15,12 +16,36 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 {
+	flags := flag.NewFlagSet("clusterops", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	timeout := flags.Duration("timeout", network.DefaultTimeout, "timeout for each DNS lookup or TCP connection")
+	reverse := flags.Bool("reverse-dns", false, "look up PTR records and warn on failure")
+	list := flags.Bool("list", false, "validate and list the CSV without network access")
+	flags.Usage = func() {
 		fmt.Fprintln(stderr, "usage: clusterops <csv-file>")
+		fmt.Fprintln(stderr, "       clusterops [options] <csv-file>")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 1 || flags.Arg(0) == "" {
+		flags.Usage()
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintln(stderr, "--timeout must be positive")
+		return 2
+	}
+	if *list && *reverse {
+		fmt.Fprintln(stderr, "--list cannot be combined with --reverse-dns")
 		return 2
 	}
 
-	path := args[0]
+	path := flags.Arg(0)
 	file, err := os.Open(path)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -37,26 +62,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, closeErr)
 		return 1
 	}
+	if *list {
+		if err := printEndpoints(stdout, endpoints); err != nil {
+			fmt.Fprintf(stderr, "writing endpoints: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 
-	if err := printEndpoints(stdout, endpoints); err != nil {
-		fmt.Fprintf(stderr, "writing endpoints: %v\n", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	checker := network.Checker{Timeout: *timeout, ReverseDNS: *reverse}
+	report, err := checker.Check(ctx, endpoints)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return reportExitCode(stdout, stderr, report)
+}
+
+func reportExitCode(stdout, stderr io.Writer, report network.Report) int {
+	if err := printReport(stdout, stderr, report); err != nil {
+		fmt.Fprintf(stderr, "writing report: %v\n", err)
+		return 1
+	}
+	if report.Degraded > 0 || report.Failed > 0 {
 		return 1
 	}
 	return 0
-}
-
-func printEndpoints(out io.Writer, endpoints []network.Endpoint) error {
-	// Keep quoted CSV fields containing tabs or line breaks in a single cell.
-	cell := strings.NewReplacer("\t", "\\t", "\n", "\\n", "\r", "\\r", "\v", "\\v", "\f", "\\f")
-	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "HOST\tPORT\tDESCRIPTION")
-	for _, endpoint := range endpoints {
-		fmt.Fprintf(table, "%s\t%d\t%s\n",
-			cell.Replace(endpoint.Host), endpoint.Port, cell.Replace(endpoint.Description))
-	}
-	if err := table.Flush(); err != nil {
-		return err
-	}
-	_, err := fmt.Fprintf(out, "\nTotal endpoints: %d\n", len(endpoints))
-	return err
 }

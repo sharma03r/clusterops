@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,11 +33,19 @@ func TestRun(t *testing.T) {
 		wantOutput string
 		wantErr    string
 	}{
-		{"valid file", []string{valid}, 0, table, ""},
+		// Preserve the original offline listing without resolving the fixture hosts.
+		{"valid file", []string{"--list", valid}, 0, table, ""},
 		{"missing argument", nil, 2, "", "usage: clusterops <csv-file>"},
 		{"extra argument", []string{valid, invalid}, 2, "", "usage: clusterops <csv-file>"},
 		{"missing file", []string{missing}, 1, "", missing},
 		{"invalid endpoint", []string{invalid}, 1, "", "record 4"},
+		{"empty path", []string{""}, 2, "", "usage:"},
+		{"help", []string{"--help"}, 0, "", "default 5s"},
+		{"unknown option", []string{"--unknown", valid}, 2, "", "flag provided but not defined"},
+		{"invalid duration", []string{"--timeout=invalid", valid}, 2, "", "invalid value"},
+		{"zero timeout", []string{"--timeout=0", valid}, 2, "", "must be positive"},
+		{"negative timeout", []string{"--timeout=-1s", valid}, 2, "", "must be positive"},
+		{"conflicting flags", []string{"--list", "--reverse-dns", valid}, 2, "", "cannot be combined"},
 	}
 
 	for _, tc := range tests {
@@ -54,5 +64,31 @@ func TestRun(t *testing.T) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestRunConnectivity(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	path := filepath.Join(t.TempDir(), "endpoints.csv")
+	input := fmt.Sprintf("host,port,description\n127.0.0.1,%d,\"local, test\"\n", port)
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr strings.Builder
+	code := run([]string{"--timeout", "2s", path}, &stdout, &stderr)
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+	}
+	for _, want := range []string{"127.0.0.1", fmt.Sprint(port), "CONNECTED", "local, test",
+		"Total endpoints: 1  PASS: 1  DEGRADED: 0  FAIL: 0"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("report missing %q: %s", want, stdout.String())
+		}
 	}
 }
